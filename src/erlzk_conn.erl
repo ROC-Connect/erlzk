@@ -26,6 +26,12 @@
 
 -define(ZK_SOCKET_OPTS, [binary, {active, true}, {packet, 4}, {reuseaddr, true}, {linger, {false, 0}}]).
 -define(ZK_SOCKET_OPTS_CLOSE, [{linger, {true, 1}}]).
+%% ?ZK_SOCKET_OPTS for TLS: the TCP socket stays raw and passive until ssl takes it over,
+%% framing and active mode belong to the TLS socket
+-define(ZK_TLS_TCP_OPTS, [binary, {active, false}, {reuseaddr, true}, {linger, {false, 0}}]).
+-define(ZK_TLS_OPTS, [binary, {active, true}, {packet, 4}]).
+%% socket options erlzk sets itself: not accepted in the ssl option
+-define(ZK_TLS_RESERVED_OPTS, [active, packet, packet_size, mode, header, binary, list]).
 -ifdef(zk_connect_timeout).
 -define(ZK_CONNECT_TIMEOUT, ?zk_connect_timeout).
 -else.
@@ -48,6 +54,8 @@
     auth_data = [],
     chroot = "/",
     socket,
+    transport = gen_tcp,
+    ssl_opts = [],
     host,
     port,
     proto_ver,
@@ -163,17 +171,25 @@ init([ServerList, Timeout, Options]) ->
         BinValue when is_binary(BinValue) -> get_chroot_path(binary_to_list(BinValue));
         CrValue   -> get_chroot_path(CrValue)
     end,
+    case get_transport(Options) of
+        {ok, Transport} ->
+            do_init(ServerList, Timeout, AuthData, Chroot, ResetWatch, ReconnectExpired, Monitor, Transport);
+        {error, Reason} ->
+            {stop, Reason}
+    end.
+
+do_init(ServerList, Timeout, AuthData, Chroot, ResetWatch, ReconnectExpired, Monitor, Transport={TransportMod, SslOpts}) ->
     process_flag(trap_exit, true),
     case resolve_servers(ServerList) of
         {ok, ResolvedServerList} ->
-            DedupedServerList = lists:usort(ResolvedServerList),
+            DedupedServerList = dedup_servers(ResolvedServerList),
             ShuffledServerList = shuffle(DedupedServerList),
 
             ProtocolVersion = 0,
             Zxid = 0,
             SessionId = 0,
             Password = <<0:128>>,
-            case connect(ShuffledServerList, ProtocolVersion, Zxid, Timeout, SessionId, Password) of
+            case connect(ShuffledServerList, ProtocolVersion, Zxid, Timeout, SessionId, Password, Transport) of
                 {ok, State=#state{host=Host, port=Port, ping_interval=PingIntv}} ->
                     NewState = State#state{
                         auth_data=AuthData, chroot=Chroot,
@@ -189,6 +205,7 @@ init([ServerList, Timeout, Options]) ->
                     erlang:send_after(?ZK_RECONNECT_INTERVAL, self(), reconnect),
                     State = #state{
                         servers=ShuffledServerList,
+                        transport=TransportMod, ssl_opts=SslOpts,
                         auth_data=AuthData, chroot=Chroot,
                         proto_ver=ProtocolVersion, timeout=Timeout,
                         session_id=SessionId, password=Password,
@@ -208,31 +225,31 @@ handle_call(stop, _From, State) ->
     {stop, normal, ok, State};
 handle_call(_, _From, State=#state{socket=undefined, ping_interval=PingIntv}) ->
     {reply, {error, closed}, State, PingIntv};
-handle_call({add_auth, Args}, From, State=#state{socket=Socket, ping_interval=PingIntv, auths=Auths}) ->
-    case gen_tcp:send(Socket, erlzk_codec:pack(add_auth, Args, -4)) of
+handle_call({add_auth, Args}, From, State=#state{socket=Socket, transport=Transport, ping_interval=PingIntv, auths=Auths}) ->
+    case transport_send(Transport, Socket, erlzk_codec:pack(add_auth, Args, -4)) of
         ok ->
             NewAuths = queue:in(From, Auths),
             {noreply, State#state{auths=NewAuths}, PingIntv};
         {error, Reason} ->
             {reply, {error, Reason}, State, PingIntv}
     end;
-handle_call({set_watches, Args}, _From, State=#state{socket=Socket, ping_interval=PingIntv}) ->
-    case gen_tcp:send(Socket, erlzk_codec:pack(set_watches, Args, -8)) of
+handle_call({set_watches, Args}, _From, State=#state{socket=Socket, transport=Transport, ping_interval=PingIntv}) ->
+    case transport_send(Transport, Socket, erlzk_codec:pack(set_watches, Args, -8)) of
         ok ->
             {noreply, State, PingIntv};
         {error, Reason} ->
             {reply, {error, Reason}, State, PingIntv}
     end;
-handle_call({Op, Args}, From, State=#state{chroot=Chroot, socket=Socket, xid=Xid, ping_interval=PingIntv, reqs=Reqs}) ->
-    case gen_tcp:send(Socket, erlzk_codec:pack(Op, Args, Xid, Chroot)) of
+handle_call({Op, Args}, From, State=#state{chroot=Chroot, socket=Socket, transport=Transport, xid=Xid, ping_interval=PingIntv, reqs=Reqs}) ->
+    case transport_send(Transport, Socket, erlzk_codec:pack(Op, Args, Xid, Chroot)) of
         ok ->
             NewReqs = dict:store(Xid, {Op, From}, Reqs),
             {noreply, State#state{xid=Xid+1, reqs=NewReqs}, PingIntv};
         {error, Reason} ->
             {reply, {error, Reason}, State#state{xid=Xid+1}, PingIntv}
     end;
-handle_call({Op, Args, Watcher}, From, State=#state{chroot=Chroot, socket=Socket, xid=Xid, ping_interval=PingIntv, reqs=Reqs}) ->
-    case gen_tcp:send(Socket, erlzk_codec:pack(Op, Args, Xid, Chroot)) of
+handle_call({Op, Args, Watcher}, From, State=#state{chroot=Chroot, socket=Socket, transport=Transport, xid=Xid, ping_interval=PingIntv, reqs=Reqs}) ->
+    case transport_send(Transport, Socket, erlzk_codec:pack(Op, Args, Xid, Chroot)) of
         ok ->
             Path = element(1, Args),
             NewReqs = dict:store(Xid, {Op, From, Path, Watcher}, Reqs),
@@ -242,14 +259,14 @@ handle_call({Op, Args, Watcher}, From, State=#state{chroot=Chroot, socket=Socket
     end;
 handle_call(kill_session, _From, State=#state{servers=ServerList, proto_ver=ProtoVer, zxid=Zxid,
                                               timeout=Timeout, session_id=SessionId, password=Passwd,
-                                              ping_interval=PingIntv}) ->
+                                              transport=Transport, ssl_opts=SslOpts, ping_interval=PingIntv}) ->
     % create a second connection for this zk session then close it - this is the approved
     % way to make a zk session timeout.
-    case connect(ServerList, ProtoVer, Zxid, Timeout, SessionId, Passwd) of
+    case connect(ServerList, ProtoVer, Zxid, Timeout, SessionId, Passwd, {Transport, SslOpts}) of
         {ok, #state{socket=Socket, heartbeat_watcher=HeartbeatWatcher}} ->
             stop_heartbeat(HeartbeatWatcher),
-            inet:setopts(Socket, [{active, false}]),
-            close_connection(Socket),
+            transport_setopts(Transport, Socket, [{active, false}]),
+            close_connection(Transport, Socket),
             {reply, ok, State, PingIntv};
         {error, Reason} ->
             {reply, {error, Reason}, State, PingIntv}
@@ -257,9 +274,9 @@ handle_call(kill_session, _From, State=#state{servers=ServerList, proto_ver=Prot
 handle_call(_Request, _From, State=#state{ping_interval=PingIntv}) ->
     {noreply, State, PingIntv}.
 
-handle_cast(no_heartbeat, State=#state{host=Host, port=Port, monitor=Monitor, socket=Socket}) ->
+handle_cast(no_heartbeat, State=#state{host=Host, port=Port, monitor=Monitor, socket=Socket, transport=Transport}) ->
     error_logger:error_msg("Connection to ~p:~p is not responding, will close and reconnect~n", [Host, Port]),
-    close_connection(Socket, false),
+    close_connection(Transport, Socket, false),
     notify_monitor_server_state(Monitor, disconnected, Host, Port),
     State1 = notify_callers_closed(State),
     reconnect(State1);
@@ -268,12 +285,14 @@ handle_cast(_Request, State=#state{ping_interval=PingIntv}) ->
 
 handle_info(timeout, State=#state{socket=undefined, ping_interval=PingIntv}) ->
     {noreply, State, PingIntv};
-handle_info(timeout, State=#state{socket=Socket, ping_interval=PingIntv}) ->
-    gen_tcp:send(Socket, <<-2:32, 11:32>>),
+handle_info(timeout, State=#state{socket=Socket, transport=Transport, ping_interval=PingIntv}) ->
+    transport_send(Transport, Socket, <<-2:32, 11:32>>),
     {noreply, State, PingIntv};
-handle_info({tcp, Socket, Packet}, State=#state{chroot=Chroot, socket=Socket, ping_interval=PingIntv,
-                                               auths=Auths, reqs=Reqs, watchers=Watchers,
-                                               heartbeat_watcher={HeartbeatWatcher, _HeartbeatRef}}) ->
+%% {ssl, ...}, {ssl_closed, ...} and {ssl_error, ...} are handled exactly like their tcp counterparts
+handle_info({DataTag, Socket, Packet}, State=#state{chroot=Chroot, socket=Socket, ping_interval=PingIntv,
+                                                  auths=Auths, reqs=Reqs, watchers=Watchers,
+                                                  heartbeat_watcher={HeartbeatWatcher, _HeartbeatRef}})
+  when DataTag =:= tcp; DataTag =:= ssl ->
     {Xid, Zxid, Code, Body} = erlzk_codec:unpack(Packet),
     erlzk_heartbeat:beat(HeartbeatWatcher),
     case Xid of
@@ -320,16 +339,18 @@ handle_info({tcp, Socket, Packet}, State=#state{chroot=Chroot, socket=Socket, pi
                     {noreply, State#state{zxid=Zxid}, PingIntv}
             end
     end;
-handle_info({tcp_closed, Socket}, State=#state{socket=Socket, host=Host, port=Port, monitor=Monitor, heartbeat_watcher=HeartbeatWatcher}) ->
+handle_info({ClosedTag, Socket}, State=#state{socket=Socket, host=Host, port=Port, monitor=Monitor, heartbeat_watcher=HeartbeatWatcher})
+  when ClosedTag =:= tcp_closed; ClosedTag =:= ssl_closed ->
     error_logger:error_msg("Connection to ~p:~p is broken, reconnecting now~n", [Host, Port]),
     stop_heartbeat(HeartbeatWatcher),
     notify_monitor_server_state(Monitor, disconnected, Host, Port),
     State1 = notify_callers_closed(State),
 %%    error_logger:error_msg("State0: ~p~nState1: ~p~n",[State, State1]),
     reconnect(State1#state{socket=undefined, heartbeat_watcher=undefined});
-handle_info({tcp_error, Socket, Reason}, State=#state{socket=Socket, host=Host, port=Port, monitor=Monitor, heartbeat_watcher=HeartbeatWatcher}) ->
+handle_info({ErrorTag, Socket, Reason}, State=#state{socket=Socket, transport=Transport, host=Host, port=Port, monitor=Monitor, heartbeat_watcher=HeartbeatWatcher})
+  when ErrorTag =:= tcp_error; ErrorTag =:= ssl_error ->
     error_logger:error_msg("Connection to ~p:~p encountered an error, will close and reconnect: ~p~n", [Host, Port, Reason]),
-    close_connection(Socket, false),
+    close_connection(Transport, Socket, false),
     stop_heartbeat(HeartbeatWatcher),
     notify_monitor_server_state(Monitor, disconnected, Host, Port),
     State1 = notify_callers_closed(State),
@@ -346,20 +367,20 @@ handle_info({'EXIT', _Ref, Reason}, State) ->
 handle_info(_Info, State=#state{ping_interval=PingIntv}) ->
     {noreply, State, PingIntv}.
 
-terminate(normal, #state{socket=Socket, heartbeat_watcher=HeartbeatWatcher}) ->
+terminate(normal, #state{socket=Socket, transport=Transport, heartbeat_watcher=HeartbeatWatcher}) ->
     stop_heartbeat(HeartbeatWatcher),
-    close_connection(Socket),
+    close_connection(Transport, Socket),
     error_logger:info_msg("Server is closed~n"),
     ok;
-terminate(shutdown, #state{socket=Socket, heartbeat_watcher=HeartbeatWatcher}) ->
+terminate(shutdown, #state{socket=Socket, transport=Transport, heartbeat_watcher=HeartbeatWatcher}) ->
     stop_heartbeat(HeartbeatWatcher),
-    close_connection(Socket),
+    close_connection(Transport, Socket),
     error_logger:info_msg("Server is shutdown~n"),
     ok;
-terminate(Reason, #state{socket=Socket, heartbeat_watcher=HeartbeatWatcher}) ->
+terminate(Reason, #state{socket=Socket, transport=Transport, heartbeat_watcher=HeartbeatWatcher}) ->
     error_logger:error_msg("Connection terminating with reason: ~p~n", [Reason]),
     stop_heartbeat(HeartbeatWatcher),
-    close_connection(Socket),
+    close_connection(Transport, Socket),
     error_logger:error_msg("Server is terminated: ~p~n", [Reason]),
     ok.
 
@@ -382,10 +403,13 @@ resolve_servers([Server|Left], ResolvedServerAcc) ->
             {error, Reason}
     end.
 
+%% Every resolved server is {Address, Port, Name}: Name is the host as configured, kept for
+%% the TLS host name check (the server certificate names the host, not its address).
 resolve_server({Host, Port}) ->
     case inet:gethostbyname(Host) of
         {ok, #hostent{h_addr_list=Addresses}} ->
-            {ok, [{Address, Port} || Address <- Addresses]};
+            Name = server_name(Host),
+            {ok, [{Address, Port, Name} || Address <- Addresses]};
         {error, nxdomain} ->
             error_logger:error_msg("Resolving ~p:~p encountered an error: nxdomain~n", [Host, Port]),
             {ok, []};
@@ -394,58 +418,75 @@ resolve_server({Host, Port}) ->
             {error, Reason}
     end.
 
+%% Same as lists:usort/1 on the {Address, Port} pairs: two host names resolving to the same
+%% address and port are one server (the name of the smallest entry is kept).
+dedup_servers(ServerList) ->
+    [Server || {_, Server} <- lists:ukeysort(1, [{{Address, Port}, Server} || Server={Address, Port, _Name} <- lists:sort(ServerList)])].
+
+server_name(Host) when is_atom(Host) ->
+    server_name(atom_to_list(Host));
+server_name(Host) when is_list(Host) ->
+    case inet:parse_strict_address(Host) of
+        {ok, Address} -> Address;
+        _ -> string:trim(Host, trailing, ".")
+    end;
+server_name(Host) ->
+    Host.
+
 shuffle(L) ->
     % Uses rand module rather than random when available, so initial seed is not constant and list is shuffled differently on first call
     [X||{_,X} <- lists:sort([{?RANDOM_UNIFORM, N} || N <- L])].
 
-connect(ServerList, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword) ->
-    connect(ServerList, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, []).
+connect(ServerList, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, Transport) ->
+    connect(ServerList, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, Transport, []).
 
-connect([], _ProtocolVersion, _LastZxidSeen, _Timeout, _LastSessionId, _LastPassword, _FailedServerList) ->
+connect([], _ProtocolVersion, _LastZxidSeen, _Timeout, _LastSessionId, _LastPassword, _Transport, _FailedServerList) ->
     {error, no_available_server};
-connect([Server={Host,Port}|Left], ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, FailedServerList) ->
+connect([Server={Host,Port,Name}|Left], ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, Transport={TransportMod, SslOpts}, FailedServerList) ->
     error_logger:info_msg("Connecting to ~p:~p~n", [Host, Port]),
-    case gen_tcp:connect(Host, Port, ?ZK_SOCKET_OPTS, ?ZK_CONNECT_TIMEOUT) of
+    case transport_connect(TransportMod, Host, Port, Name, SslOpts) of
         {ok, Socket} ->
-            error_logger:info_msg("Connected ~p:~p, sending connect command~n", [Host, Port]),
-            case gen_tcp:send(Socket, erlzk_codec:pack(connect, {ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword})) of
+            log_connected(TransportMod, Host, Port, Name),
+            case transport_send(TransportMod, Socket, erlzk_codec:pack(connect, {ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword})) of
                 ok ->
                     receive
-                        {tcp, Socket, Packet} ->
+                        {DataTag, Socket, Packet} when DataTag =:= tcp; DataTag =:= ssl ->
                             {ProtoVer, RealTimeOut, SessionId, Password} = erlzk_codec:unpack(connect, Packet),
                             case SessionId of
                                 0 ->
                                     error_logger:warning_msg("Session expired, connection to ~p:~p will be closed~n", [Host, Port]),
-                                    gen_tcp:close(Socket),
+                                    transport_abort(TransportMod, Socket),
                                     {error, {session_expired, Host, Port}};
                                 _ ->
                                     error_logger:info_msg("Connection to ~p:~p is established~n", [Host, Port]),
                                     {ok, HeartbeatWatcher} = erlzk_heartbeat:start(self(), RealTimeOut * 2 div 3),
                                     ServerList = Left ++ lists:reverse([Server|FailedServerList]),
-                                    {ok, #state{servers=ServerList, socket=Socket, host=Host, port=Port,
+                                    {ok, #state{servers=ServerList, socket=Socket, transport=TransportMod, ssl_opts=SslOpts,
+                                                host=Host, port=Port,
                                                 proto_ver=ProtoVer, timeout=RealTimeOut, session_id=SessionId, password=Password,
                                                 ping_interval=(RealTimeOut div 3), heartbeat_watcher={HeartbeatWatcher, erlang:monitor(process, HeartbeatWatcher)}}}
                             end;
-                        {tcp_closed, Socket} ->
+                        {ClosedTag, Socket} when ClosedTag =:= tcp_closed; ClosedTag =:= ssl_closed ->
                             error_logger:error_msg("Connection to ~p:~p is closed~n", [Host, Port]),
-                            connect(Left, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, [Server|FailedServerList]);
-                        {tcp_error, Socket, Reason} ->
+                            connect(Left, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, Transport, [Server|FailedServerList]);
+                        {ErrorTag, Socket, Reason} when ErrorTag =:= tcp_error; ErrorTag =:= ssl_error ->
                             error_logger:error_msg("Connection to ~p:~p encountered an error: ~p~n", [Host, Port, Reason]),
-                            gen_tcp:close(Socket),
-                            connect(Left, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, [Server|FailedServerList])
+                            transport_abort(TransportMod, Socket),
+                            connect(Left, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, Transport, [Server|FailedServerList])
                     after ?ZK_CONNECT_TIMEOUT ->
                         error_logger:error_msg("Connection to ~p:~p timeout~n", [Host, Port]),
-                        gen_tcp:close(Socket),
-                        connect(Left, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, [Server|FailedServerList])
+                        transport_abort(TransportMod, Socket),
+                        connect(Left, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, Transport, [Server|FailedServerList])
                     end;
                 {error, Reason} ->
                     error_logger:error_msg("Sending connect command to ~p:~p encountered an error: ~p~n", [Host, Port, Reason]),
-                    gen_tcp:close(Socket),
-                    connect(Left, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, [Server|FailedServerList])
+                    transport_abort(TransportMod, Socket),
+                    connect(Left, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, Transport, [Server|FailedServerList])
             end;
         {error, Reason} ->
+            % with ssl this includes a failed TLS handshake (bad certificate, host name mismatch, ...)
             error_logger:error_msg("Connecting to ~p:~p encountered an error: ~p~n", [Host, Port, Reason]),
-            connect(Left, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, [Server|FailedServerList])
+            connect(Left, ProtocolVersion, LastZxidSeen, Timeout, LastSessionId, LastPassword, Transport, [Server|FailedServerList])
     end.
 
 %% Compared to the original version, we resolve again the server list
@@ -454,10 +495,10 @@ connect([Server={Host,Port}|Left], ProtocolVersion, LastZxidSeen, Timeout, LastS
 reconnect(State=#state{unresolved_servers= UnresolvedServers, auth_data=AuthData, chroot=Chroot, host=OldHost, port=OldPort,
                        proto_ver=ProtoVer, zxid=Zxid, timeout=Timeout, session_id=SessionId, password=Passwd,
                        xid=Xid, reset_watch=ResetWatch, reconnect_expired=ReconnectExpired,
-                       monitor=Monitor, watchers=Watchers}) ->
+                       monitor=Monitor, watchers=Watchers, transport=Transport, ssl_opts=SslOpts}) ->
     case resolve_servers(UnresolvedServers) of
         {ok, ServerList} ->
-            case connect(ServerList, ProtoVer, Zxid, Timeout, SessionId, Passwd) of
+            case connect(ServerList, ProtoVer, Zxid, Timeout, SessionId, Passwd, {Transport, SslOpts}) of
                 {ok, NewState=#state{host=Host, port=Port, ping_interval=PingIntv, heartbeat_watcher=HeartbeatWatcher}} ->
                     error_logger:warning_msg("Reconnect to ~p:~p successful~n", [Host, Port]),
                     RenewState = NewState#state{
@@ -500,10 +541,10 @@ reconnect_after_session_expired(State=#state{
     unresolved_servers= UnresolvedServers,
     auth_data=AuthData, chroot=Chroot,
     timeout=Timeout, reset_watch=ResetWatch,
-    monitor=Monitor, watchers=Watchers}) ->
+    monitor=Monitor, watchers=Watchers, transport=Transport, ssl_opts=SslOpts}) ->
     case resolve_servers(UnresolvedServers) of
         {ok, ServerList} ->
-            case connect(ServerList, 0, 0, Timeout, 0, <<0:128>>) of
+            case connect(ServerList, 0, 0, Timeout, 0, <<0:128>>, {Transport, SslOpts}) of
                 {ok, NewState=#state{host=Host, port=Port, ping_interval=PingIntv, heartbeat_watcher=HeartbeatWatcher}} ->
                     error_logger:warning_msg("Creating a new connection to ~p:~p successful~n", [Host, Port]),
                     RenewState = reset_watch_return_new_state(NewState#state{
@@ -627,17 +668,101 @@ get_chroot_path(P) -> get_chroot_path0(lists:reverse(P)).
 get_chroot_path0("/" ++ P) -> get_chroot_path0(P);
 get_chroot_path0(P) -> lists:reverse(P).
 
-close_connection(Socket) ->
-    close_connection(Socket, true).
+close_connection(Transport, Socket) ->
+    close_connection(Transport, Socket, true).
 
-close_connection(undefined, _) ->
+close_connection(_Transport, undefined, _) ->
     ok;
-close_connection(Socket, true) ->
-    inet:setopts(Socket, ?ZK_SOCKET_OPTS_CLOSE),
-    gen_tcp:send(Socket, <<1:32, -11:32>>),
+close_connection(Transport, Socket, true) ->
+    transport_setopts(Transport, Socket, ?ZK_SOCKET_OPTS_CLOSE),
+    transport_send(Transport, Socket, <<1:32, -11:32>>),
+    transport_close(Transport, Socket);
+close_connection(Transport, Socket, false) ->
+    transport_abort(Transport, Socket).
+
+%% {ssl, [ssl:tls_client_option()]} switches the connection to TLS; without it (the default)
+%% erlzk talks plain TCP exactly as before. ssl is only started when it is used.
+get_transport(Options) ->
+    case proplists:get_value(ssl, Options) of
+        undefined ->
+            {ok, {gen_tcp, []}};
+        SslOpts when is_list(SslOpts) ->
+            case [Opt || Opt <- SslOpts, is_reserved_socket_opt(Opt)] of
+                [] ->
+                    case application:ensure_all_started(ssl) of
+                        {ok, _} -> {ok, {ssl, SslOpts}};
+                        {error, Reason} -> {error, {ssl_not_started, Reason}}
+                    end;
+                Reserved ->
+                    {error, {bad_option, {ssl, Reserved}}}
+            end;
+        SslOpts ->
+            {error, {bad_option, {ssl, SslOpts}}}
+    end.
+
+transport_connect(gen_tcp, Host, Port, _Name, _SslOpts) ->
+    gen_tcp:connect(Host, Port, ?ZK_SOCKET_OPTS, ?ZK_CONNECT_TIMEOUT);
+transport_connect(ssl, Host, Port, Name, SslOpts) ->
+    % one ?ZK_CONNECT_TIMEOUT for the TCP connect and the TLS handshake together
+    Deadline = erlang:monotonic_time(millisecond) + ?ZK_CONNECT_TIMEOUT,
+    case gen_tcp:connect(Host, Port, ?ZK_TLS_TCP_OPTS, ?ZK_CONNECT_TIMEOUT) of
+        {ok, TcpSocket} ->
+            Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
+            case ssl:connect(TcpSocket, ?ZK_TLS_OPTS ++ ssl_host_check_opts(Name, SslOpts) ++ SslOpts, Remaining) of
+                {ok, Socket} ->
+                    {ok, Socket};
+                {error, Reason} ->
+                    gen_tcp:close(TcpSocket),
+                    {error, Reason}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+is_reserved_socket_opt({Key, _}) -> lists:member(Key, ?ZK_TLS_RESERVED_OPTS);
+is_reserved_socket_opt(Key)      -> lists:member(Key, ?ZK_TLS_RESERVED_OPTS).
+
+log_connected(gen_tcp, Host, Port, _Name) ->
+    error_logger:info_msg("Connected ~p:~p, sending connect command~n", [Host, Port]);
+log_connected(ssl, Host, Port, Name) ->
+    % TLS 1.3: the server checks the client certificate after this, a rejection arrives as ssl_error
+    error_logger:info_msg("TLS handshake with ~p:~p (~p) done, sending connect command~n", [Host, Port, Name]).
+
+%% Host is the resolved address: the certificate is checked against the configured host name
+%% instead (sent as SNI, matched like https: RFC 6125, wildcards in the left-most label).
+%% When the configured host is an IP address there is no name: ssl checks the certificate's IP
+%% SANs against the address and sends no SNI. Options given in SslOpts take precedence.
+ssl_host_check_opts(Name, SslOpts) when is_list(Name) ->
+    Defaults = [{server_name_indication, Name},
+                {customize_hostname_check, [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]}],
+    [Opt || Opt={Key, _} <- Defaults, not proplists:is_defined(Key, SslOpts)];
+ssl_host_check_opts(_Address, _SslOpts) ->
+    [].
+
+transport_send(gen_tcp, Socket, Packet) ->
+    gen_tcp:send(Socket, Packet);
+transport_send(ssl, Socket, Packet) ->
+    ssl:send(Socket, Packet).
+
+transport_setopts(gen_tcp, Socket, Opts) ->
+    inet:setopts(Socket, Opts);
+transport_setopts(ssl, Socket, Opts) ->
+    ssl:setopts(Socket, Opts).
+
+%% graceful: ssl:close/1 sends close_notify and waits up to 5 s for the peer's (OTP's own
+%% timeout), only used after closeSession
+transport_close(gen_tcp, Socket) ->
     gen_tcp:close(Socket);
-close_connection(Socket, false) ->
-    gen_tcp:close(Socket).
+transport_close(ssl, Socket) ->
+    ssl:close(Socket).
+
+%% broken or abandoned connection: never wait for the peer, a silent server must not eat
+%% the reconnect time (ssl:close/1 alone blocks 5 s when the peer does not answer)
+transport_abort(gen_tcp, Socket) ->
+    gen_tcp:close(Socket);
+transport_abort(ssl, Socket) ->
+    ssl:shutdown(Socket, read_write),
+    ssl:close(Socket).
 
 stop_heartbeat(undefined) -> ok;
 stop_heartbeat({HeartbeatWatcher, HeartbeatRef}) ->

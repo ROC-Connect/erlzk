@@ -30,7 +30,8 @@
                         {disable_watch_auto_reset, boolean()} |
                         {disable_expire_reconnect, boolean()} |
                         {auth_data, [{Scheme::nonempty_string(), Id::binary()}]} |
-                        {monitor, pid()}].
+                        {monitor, pid()} |
+                        {ssl, [ssl:tls_client_option()]}].
 -type acl()         :: {[perms()], scheme(), id()}.
 -type perms()       :: r | w | c | d | a.
 -type scheme()      :: nonempty_string().
@@ -59,15 +60,15 @@ stop() ->
 
 %% @doc Connect to ZooKeeper.
 %% @see connect/4
--spec connect(server_list(), pos_integer()) -> {ok, pid()} | {error, atom()}.
+-spec connect(server_list(), pos_integer()) -> {ok, pid()} | {error, term()}.
 connect(ServerList, Timeout) ->
     connect(ServerList, Timeout, []).
 
 %% @doc Connect to ZooKeeper.
 %% @see connect/4
--spec connect(server_list(), pos_integer(), options()) -> {ok, pid()} | {error, atom()};
+-spec connect(server_list(), pos_integer(), options()) -> {ok, pid()} | {error, term()};
              ({local, Name::atom()} | {global, GlobalName::term()} | {via, Module::atom(), ViaName::term()},
-              server_list(), pos_integer()) -> {ok, pid()} | {error, atom()}.
+              server_list(), pos_integer()) -> {ok, pid()} | {error, term()}.
 connect(ServerList, Timeout, Options) when is_list(Options) ->
     ConnectionType = proplists:get_value(connection_type, Options, temporary),
     erlzk_conn_sup:start_conn(ConnectionType, [ServerList, Timeout, Options]);
@@ -87,8 +88,11 @@ connect(ServerName, ServerList, Timeout) when is_integer(Timeout) ->
 %% <em>auth_data</em>: the auths need to be added after connected
 %%
 %% <em>monitor</em>: a process receiving the message of connection state changing
+%%
+%% <em>ssl</em>: connect over TLS with these ssl client options (default: plain TCP), the server
+%% certificate is checked against the host name in ServerList
 -spec connect({local, Name::atom()} | {global, GlobalName::term()} | {via, Module::atom(), ViaName::term()},
-              server_list(), pos_integer(), options()) -> {ok, pid()} | {error, atom()}.
+              server_list(), pos_integer(), options()) -> {ok, pid()} | {error, term()}.
 connect(ServerName, ServerList, Timeout, Options) ->
     ConnectionType = proplists:get_value(connection_type, Options, temporary),
     erlzk_conn_sup:start_conn(ConnectionType, [ServerName, ServerList, Timeout, Options]).
