@@ -95,6 +95,8 @@ the options parameter is a `proplists`, support 5 option types:
 + disable_expire_reconnect: whether to disable reconnection after a session has expired, default is false
 + auth_data: the auths need to be added after connected
 + monitor: a process receiving the message of connection state changing
++ ssl: connect over TLS (ZooKeeper `secureClientPort`, or `client.portUnification`) with these
+  `ssl:tls_client_option()`s, default is plain TCP
 
 If you set monitor, each time erlzk is disconnected or reconnected or (reconnected after) session expired,
 will send monitor a message in the form of {State, Host, Port}, there are 3 states:
@@ -107,6 +109,25 @@ will send monitor a message in the form of {State, Host, Port}, there are 3 stat
 {ok, Pid} = erlzk:connect([{"localhost", 2181}], 30000, [{chroot, "/zk"},
 														 {auth_data, [{"digest", <<"foo:bar">>}],
                                                          {monitor, Monitor}]).
+```
+
+With `{ssl, SslOpts}` erlzk starts the `ssl` application and opens every connection with
+`ssl:connect/4`. The server certificate is verified against the host name given in ServerList
+(sent as SNI, matched like https), not against the address it resolves to; when the host is an
+IP address the certificate needs that IP address as a subjectAltName. A `server_name_indication`
+or `customize_hostname_check` in SslOpts replaces erlzk's. Socket options (`active`, `packet`,
+`packet_size`, `mode`, `header`, `binary`, `list`) are erlzk's: connect returns
+`{error, {bad_option, {ssl, Opts}}}` for them. One connect timeout covers the TCP connect and the
+TLS handshake together. A failed handshake counts as a failed connection attempt: the next server
+is tried, then the reconnect loop goes on as for TCP. A broken connection is dropped without
+waiting for the server's TLS close_notify. Example, mutual
+TLS with a client certificate:
+
+```erlang
+{ok, Pid} = erlzk:connect([{"zk-0.zk-headless.ns.svc", 2181}], 30000,
+                          [{ssl, [{certfile, "/certs/tls.crt"}, {keyfile, "/certs/tls.key"},
+                                  {cacertfile, "/certs/ca.crt"}, {verify, verify_peer},
+                                  {versions, ['tlsv1.3']}]}]).
 ```
 
 > NOTE: After session expired, erlzk can reset watches if disable_watch_auto_reset is false,
