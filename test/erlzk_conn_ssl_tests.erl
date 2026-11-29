@@ -49,7 +49,8 @@ erlzk_conn_ssl_test_() ->
              {"TLS kill_session", fun tls_kill_session/1},
              {"bad ssl option", fun bad_ssl_option/1},
              {"ssl started only when used (peer node)", fun ssl_started_only_when_used/1},
-             {"plain TCP regression", fun plain_regression/1}
+             {"plain TCP regression", fun plain_regression/1},
+             {"concurrent connections (plain and TLS)", fun concurrent_connections/1}
          ]]
      end}.
 
@@ -319,6 +320,25 @@ plain_regression(_Certs) ->
     stop_server(Server),
     reconnect_same_session(gen_tcp, [], []),
     close_sends_close_session(gen_tcp, [], []).
+
+%% two sessions open at the same time (one plain, one TLS), each with its own pid; closing one
+%% leaves the other working
+concurrent_connections(#{good := #{server := ServerOpts, client := ClientOpts}}) ->
+    {PlainServer, PlainPort} = start_server(gen_tcp, []),
+    {TlsServer, TlsPort} = start_server(ssl, ServerOpts),
+    {ok, Plain} = erlzk:connect([{?SERVER_NAME, PlainPort}], 3000, [{monitor, self()}]),
+    _ = expect_connect_request(),
+    expect_monitor(connected, PlainPort),
+    {ok, Tls} = erlzk:connect([{?SERVER_NAME, TlsPort}], 3000, [{monitor, self()}, {ssl, ClientOpts}]),
+    _ = expect_connect_request(),
+    expect_monitor(connected, TlsPort),
+    ?assertNotEqual(Plain, Tls),
+    ?assertEqual(2, length(supervisor:which_children(erlzk_conn_sup))),
+    close(Plain),
+    ?assertEqual({error, no_node}, erlzk:exists(Tls, "/a")),
+    close(Tls),
+    stop_server(PlainServer),
+    stop_server(TlsServer).
 
 %% ===================================================================
 %% Shared scenarios (TLS and plain)

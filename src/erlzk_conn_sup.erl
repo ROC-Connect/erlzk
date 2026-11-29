@@ -26,8 +26,10 @@ start_conn(Args) ->
 
 start_conn(Type, Args) ->
 %%  io:format("[~p]STARTING CONNECTION: ~p~n", [Type, Args]),
+  %% one child per connection: a fixed id would allow a single connection per node (the
+  %% second concurrent connect got {error, {already_started, FirstPid}})
   supervisor:start_child(?SUPERVISOR, #{
-    id => erlzk_conn,
+    id => {erlzk_conn, make_ref()},
     start => {erlzk_conn, start_link, Args},
     restart => Type,
     shutdown => 5000,
